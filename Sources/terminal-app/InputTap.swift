@@ -931,7 +931,31 @@ final class InputTap: @unchecked Sendable {
             AXUIElementCopyActionNames(el, &names)
             if (names as? [String] ?? []).contains(kAXPressAction) { return false }
         }
+        if role == kAXGroupRole, controlByFrame(at: mapped, roles: interactiveRoles) { return false }
         return true
+    }
+
+    /// Chrome's hit test answers with a plain group anywhere on its tab strip, so the tab under
+    /// the point is found by walking the window's children by frame.
+    private func controlByFrame(at p: CGPoint, roles: Set<String>) -> Bool {
+        func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
+            var v: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+        }
+        func holds(_ e: AXUIElement) -> Bool {
+            guard let pos = attr(e, kAXPositionAttribute), let size = attr(e, kAXSizeAttribute) else { return false }
+            var origin = CGPoint.zero, extent = CGSize.zero
+            AXValueGetValue(pos as! AXValue, .cgPoint, &origin)
+            AXValueGetValue(size as! AXValue, .cgSize, &extent)
+            return CGRect(origin: origin, size: extent).contains(p)
+        }
+        guard var e = (attr(appAX, kAXWindowsAttribute) as? [AXUIElement])?.first(where: holds) else { return false }
+        for _ in 0..<16 {
+            guard let next = (attr(e, kAXChildrenAttribute) as? [AXUIElement])?.first(where: holds) else { return false }
+            if roles.contains(attr(next, kAXRoleAttribute) as? String ?? "") { return true }
+            e = next
+        }
+        return false
     }
 
     private func mapPanePoint(paneX: CGFloat, paneY: CGFloat, paneSize: CGSize, content c: CGRect) -> CGPoint {
