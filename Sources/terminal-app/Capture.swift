@@ -77,6 +77,16 @@ final class FramePump {
     private var busy = false
     private(set) var last: CVPixelBuffer?
     private let render: (CVPixelBuffer) -> Void
+    /// At least this long between renders (0: as fast as frames come); the newest frame always
+    /// gets drawn, after the wait.
+    private var minInterval: TimeInterval = 0
+    private var lastRenderAt: TimeInterval = 0
+
+    func setMinInterval(_ s: TimeInterval) {
+        lock.lock()
+        minInterval = s
+        lock.unlock()
+    }
 
     init(render: @escaping (CVPixelBuffer) -> Void) { self.render = render }
 
@@ -95,14 +105,23 @@ final class FramePump {
         queue.async { self.drain() }
     }
 
+    /// One frame per turn on the render queue, so work queued behind it (a reset after a resize, a
+    /// screenshot, a mode change) never waits for frames to stop coming.
     private func drain() {
-        while true {
-            lock.lock()
-            guard let pb = pending else { busy = false; lock.unlock(); return }
-            pending = nil
+        lock.lock()
+        guard let pb = pending else { busy = false; lock.unlock(); return }
+        let wait = minInterval - (ProcessInfo.processInfo.systemUptime - lastRenderAt)
+        if wait > 0 {
+            // Throttled: come back then and draw whatever is newest by that time.
             lock.unlock()
-            last = pb
-            render(pb)
+            queue.asyncAfter(deadline: .now() + wait) { self.drain() }
+            return
         }
+        pending = nil
+        lock.unlock()
+        last = pb
+        lastRenderAt = ProcessInfo.processInfo.systemUptime
+        render(pb)
+        queue.async { self.drain() }
     }
 }

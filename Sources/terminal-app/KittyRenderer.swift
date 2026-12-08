@@ -28,6 +28,10 @@ final class KittyRenderer {
 
     private var limitW = Int.max, limitH = Int.max
     private let coalesceTileThreshold = 4
+    /// A remote client is watching (Rex on an iPhone): the terminal server re-encodes every image
+    /// for it, so changes go out as dirty tiles (up to half the frame) rather than whole frames.
+    /// Render queue only.
+    var sparse = false
     /// When true (window fills the pane), fills rounded-corner transparent cutouts with the window's own titlebar color.
     var fillRoundedCorners = true
     private var sampledEdgeRGBA: UInt32 = 0xff1e_1e1e
@@ -108,7 +112,10 @@ final class KittyRenderer {
         let boxArea = Int(box.x1 - box.x0) * Int(box.y1 - box.y0)
 
         let spanTiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1)
-        if spanTiles > coalesceTileThreshold * 2 || boxArea * 3 > w * h {
+        let rows = (h + tileH - 1) / tileH
+        // Sparse: up to half the tiles, and never all of them (a whole frame is one upload).
+        let maxTiles = sparse ? min(max(1, cols * rows - 1), max(coalesceTileThreshold, cols * rows / 2)) : coalesceTileThreshold
+        if !sparse, spanTiles > coalesceTileThreshold * 2 || boxArea * 3 > w * h {
             sendFullFrame(src: src, bpr: bpr, w: w, h: h)
             prevBuffer = pb
             return
@@ -130,7 +137,7 @@ final class KittyRenderer {
                     let tb = tapp_find_dirty_box(src, bpr, prevSrc, prevBpr, Int32(x0), Int32(y0), Int32(x0 + tw), Int32(y0 + th))
                     if tb.dirty != 0 {
                         dirtyTiles.append((tx, ty, x0, y0, tw, th))
-                        if dirtyTiles.count > coalesceTileThreshold {
+                        if dirtyTiles.count > maxTiles {
                             sendFullFrame(src: src, bpr: bpr, w: w, h: h)
                             prevBuffer = pb
                             return

@@ -117,6 +117,62 @@ final class InputTap: @unchecked Sendable {
     // Input queue only (calibration).
     private var lastSampleOffset: CGPoint?
 
+    /// When the tap last saw a real mouse button, wheel or key event (any thread). The terminal
+    /// reports a pane event the tap let through right after the tap sees it; a report with no
+    /// real event before it came from a remote client (Rex on an iPhone, another Mac).
+    private let lastPhysical = OSAllocatedUnfairLock<(button: TimeInterval, scroll: TimeInterval, key: TimeInterval, move: TimeInterval)>(initialState: (0, 0, 0, 0))
+    enum PhysicalKind { case button, scroll, key, move }
+    /// Which kinds of real event the tap saw in the last `within` seconds. Taken on the stdin thread
+    /// right after a read: the tap sees an event before the terminal reports it, so nothing later
+    /// can be mixed in.
+    struct PhysicalSnapshot {
+        var button = false, scroll = false, key = false, move = false
+        func saw(_ kind: PhysicalKind) -> Bool {
+            switch kind {
+            case .button: return button
+            case .scroll: return scroll
+            case .key: return key
+            case .move: return move
+            }
+        }
+    }
+    func physicalSnapshot(within: TimeInterval = 0.3) -> PhysicalSnapshot {
+        let l = lastPhysical.withLock { $0 }
+        let now = ProcessInfo.processInfo.systemUptime
+        return PhysicalSnapshot(button: now - l.button < within, scroll: now - l.scroll < within,
+                                key: now - l.key < within, move: now - l.move < within)
+    }
+
+    /// Notes a real event the terminal may report (tap thread). Pointer events wherever they are:
+    /// Rex can have several windows, and the pane may be in one the tap doesn't know yet. Keys only
+    /// while the terminal is the front app: typing in another app never reaches it, and counting it
+    /// would drop a remote client's keys. (The same front-app check `handleKey` makes per key.)
+    private func notePhysical(_ type: CGEventType) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if type == .keyDown || type == .keyUp, SkyLight.frontmostPID() != state.withLock({ $0.hostPID }) { return }
+        lastPhysical.withLock { l in
+            switch type {
+            case .keyDown, .keyUp: l.key = now
+            case .scrollWheel: l.scroll = now
+            case .mouseMoved: l.move = now
+            case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: l.button = now; l.move = now
+            default: l.button = now
+            }
+        }
+    }
+
+    // Delivery queue only: a gesture from a remote client, and its last click (double clicks).
+    private struct RemoteGesture {
+        var delivery: Delivery
+        let number: Int64
+        let button: Int64
+        let clicks: Int64
+        var last: CGPoint
+    }
+    private var remoteGesture: RemoteGesture?
+    private var remoteNumber: Int64 = 1 << 40
+    private var remoteLastClick: (at: TimeInterval, point: CGPoint, count: Int64)?
+
     private let refresher = DispatchQueue(label: "terminal-app.geometry", qos: .userInitiated)
     private var refreshTimer: DispatchSourceTimer?
 
@@ -332,7 +388,8 @@ final class InputTap: @unchecked Sendable {
             ] {
                 mask |= 1 << type.rawValue
             }
-            if enableHover { mask |= 1 << CGEventType.mouseMoved.rawValue }
+            // Moves even without hover: they tell this Mac's pointer from a remote client's.
+            mask |= 1 << CGEventType.mouseMoved.rawValue
 
             let refcon = Unmanaged.passUnretained(self).toOpaque()
             guard let tap = CGEvent.tapCreate(
@@ -366,13 +423,20 @@ final class InputTap: @unchecked Sendable {
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         switch type {
+        case .keyDown, .keyUp, .scrollWheel, .mouseMoved,
+             .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp,
+             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            notePhysical(type)
+        default: break
+        }
+        switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             log("event tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")): re-enabling")
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass(event)
         case .keyDown, .keyUp, .flagsChanged: return handleKey(type, event)
         case .scrollWheel: return handleScroll(event)
-        case .mouseMoved: return handleHover(event)
+        case .mouseMoved: return enableHover ? handleHover(event) : pass(event)
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: return handleDrag(event)
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp:
             return handleMouseButton(type, event)
@@ -495,6 +559,182 @@ final class InputTap: @unchecked Sendable {
             if debugInput { log("replayed first click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc)") }
         }
         DispatchQueue.main.async(execute: onPress)
+    }
+
+    // MARK: - Remote input
+
+    enum RemotePhase { case down, drag, up }
+
+    /// A touch or click from a remote client at pane point `p` (points). The tap never sees it,
+    /// so it's mapped from the layout alone (no calibration needed: the Mac's own pointer may
+    /// never have been over the pane) and delivered like a local one.
+    func remoteMouse(panePoint p: CGPoint, button: Int64, phase: RemotePhase) {
+        let s = state.withLock { $0 }
+        let size = s.layout.paneSize.width > 0 ? s.layout.paneSize : s.layout.content.size
+        guard size.width > 0 else { return }
+        let mapped = mapPanePoint(paneX: p.x, paneY: p.y, paneSize: size, content: s.layout.content)
+        deliverQueue.async { [self] in
+            switch phase {
+            case .down: remoteDown(at: mapped, button: button)
+            case .drag: remoteMove(to: mapped)
+            case .up: remoteUp(at: mapped)
+            }
+        }
+    }
+
+    private static func mouseType(button: Int64, _ phase: RemotePhase) -> CGEventType {
+        switch (button, phase) {
+        case (0, .down): return .leftMouseDown
+        case (0, .drag): return .leftMouseDragged
+        case (0, .up): return .leftMouseUp
+        case (1, .down): return .rightMouseDown
+        case (1, .drag): return .rightMouseDragged
+        case (1, .up): return .rightMouseUp
+        case (_, .down): return .otherMouseDown
+        case (_, .drag): return .otherMouseDragged
+        case (_, .up): return .otherMouseUp
+        }
+    }
+
+    private func postRemote(_ g: RemoteGesture, _ phase: RemotePhase, at p: CGPoint) {
+        guard !g.delivery.dropped,
+              let ev = CGEvent(mouseEventSource: nil, mouseType: Self.mouseType(button: g.button, phase), mouseCursorPosition: p,
+                               mouseButton: CGMouseButton(rawValue: UInt32(g.button)) ?? .left) else { return }
+        ev.setIntegerValueField(.mouseEventNumber, value: g.number)
+        ev.setIntegerValueField(.mouseEventClickState, value: g.clicks)
+        ev.setDoubleValueField(.mouseEventPressure, value: phase == .up ? 0 : 1)
+        if phase == .drag {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - g.last.x).rounded()))
+            ev.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - g.last.y).rounded()))
+        }
+        let d = g.delivery
+        SkyLight.postEvent(ev, toPid: d.dest, windowID: d.window, windowLocation: CGPoint(x: p.x - d.windowOrigin.x, y: p.y - d.windowOrigin.y))
+    }
+
+    private func remoteDown(at mapped: CGPoint, button: Int64) {
+        if let open = remoteGesture { remoteUp(at: open.last) }
+        let now = ProcessInfo.processInfo.systemUptime
+        var clicks: Int64 = 1
+        if let lc = remoteLastClick, now - lc.at < NSEvent.doubleClickInterval,
+           abs(lc.point.x - mapped.x) < 8, abs(lc.point.y - mapped.y) < 8 { clicks = lc.count + 1 }
+        remoteLastClick = (now, mapped, clicks)
+        remoteNumber += 1
+        let dropped = Delivery(dest: 0, window: 0, windowOrigin: .zero, dropped: true)
+        let st = state.withLock { $0 }
+        let top = SkyLight.findWindow(at: mapped)
+        if top == nil || top?.windowID == st.targetWindow, st.layout.closeButton.insetBy(dx: -2, dy: -2).contains(mapped) {
+            remoteGesture = RemoteGesture(delivery: dropped, number: remoteNumber, button: button, clicks: clicks, last: mapped)
+            if button == 0 { DispatchQueue.main.async(execute: onCloseButton) }
+            return
+        }
+        let dest = resolveDestination(hit: top, mapped: mapped, s: st)
+        if button == 0, dest.pid == targetPID, dest.wid == st.targetWindow,
+           isDraggableFrame(mapped: mapped, winLoc: dest.winLoc, windowFrame: st.layout.window, titleBand: st.layout.titleBand) {
+            remoteGesture = RemoteGesture(delivery: dropped, number: remoteNumber, button: button, clicks: clicks, last: mapped)
+            return
+        }
+        if !awakeWindows.contains(dest.wid) {
+            awakeWindows.insert(dest.wid)
+            // An Open/Save panel's window belongs to another process: wake the app's window it's on too.
+            if dest.pid != targetPID, let hostWID = top?.windowID, awakeWindows.insert(hostWID).inserted {
+                SkyLight.silentActivate(pid: targetPID, windowID: hostWID)
+            }
+            SkyLight.silentActivate(pid: dest.pid, windowID: dest.wid)
+        }
+        SkyLight.markActive(pid: dest.pid, windowID: dest.wid)
+        let g = RemoteGesture(
+            delivery: Delivery(dest: dest.pid, window: dest.wid, windowOrigin: CGPoint(x: mapped.x - dest.winLoc.x, y: mapped.y - dest.winLoc.y),
+                               dropped: false, wantsText: button == 0, point: mapped),
+            number: remoteNumber, button: button, clicks: clicks, last: mapped)
+        remoteGesture = g
+        postRemote(g, .down, at: mapped)
+        lastKeyTarget = (dest.pid, dest.wid)
+        DispatchQueue.main.async(execute: onPress)
+        if debugInput { log("remote press -> pid=\(dest.pid) wid=\(dest.wid) at \(mapped) clicks=\(clicks)") }
+    }
+
+    private func remoteMove(to mapped: CGPoint) {
+        guard var g = remoteGesture else { return }
+        postRemote(g, .drag, at: mapped)
+        g.last = mapped
+        g.delivery.dragged = true
+        remoteGesture = g
+    }
+
+    private func remoteUp(at mapped: CGPoint) {
+        guard let g = remoteGesture else { return }
+        remoteGesture = nil
+        postRemote(g, .up, at: mapped)
+        if debugInput { log("remote release at \(mapped) dragged=\(g.delivery.dragged)") }
+        let d = g.delivery
+        if !d.dropped, !d.dragged, d.wantsText {
+            let clicks = Int(g.clicks), point = d.point, pid = d.dest
+            deliverQueue.asyncAfter(deadline: .now() + 0.08) { [self] in
+                guard let text = textElement(at: point, pid: pid) else { return }
+                placeCaret(in: text, at: point, clicks: clicks, extend: false)
+            }
+        }
+    }
+
+    /// A wheel report from a remote client: `lines` > 0 scrolls up.
+    func remoteScroll(panePoint p: CGPoint, lines: Int32) {
+        let s = state.withLock { $0 }
+        let size = s.layout.paneSize.width > 0 ? s.layout.paneSize : s.layout.content.size
+        guard size.width > 0 else { return }
+        let mapped = mapPanePoint(paneX: p.x, paneY: p.y, paneSize: size, content: s.layout.content)
+        deliverQueue.async { [self] in
+            let st = state.withLock { $0 }
+            let dest = resolveDestination(hit: SkyLight.findWindow(at: mapped), mapped: mapped, s: st)
+            guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) else { return }
+            ev.location = mapped
+            SkyLight.postEvent(ev, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
+        }
+    }
+
+    /// Where the pane's keys go (delivery queue): a sheet or Open/Save panel over the middle of the
+    /// pane, else the window last clicked while it's still there, else the main window. Looked up
+    /// again at most every 150 ms: typing doesn't wait on the WindowServer per key.
+    private func keyDestination(_ st: State) -> (pid: pid_t, wid: CGWindowID) {
+        var keyDest = lastKeyTarget ?? (targetPID, st.targetWindow)
+        let now = ProcessInfo.processInfo.systemUptime
+        if st.layout.content.width > 0, now - keyTargetCheckedAt > 0.15 {
+            keyTargetCheckedAt = now
+            let center = CGPoint(x: st.layout.content.midX, y: st.layout.content.midY)
+            if let hit = SkyLight.findWindow(at: center), hit.pid == targetPID, hit.windowID != st.targetWindow {
+                let d = resolveDestination(hit: hit, mapped: center, s: st)
+                keyDest = (d.pid, d.wid)
+            } else if keyDest.pid != targetPID || keyDest.wid != st.targetWindow {
+                if SkyLight.windowBounds(keyDest.wid).map({ st.layout.content.intersects($0) }) != true {
+                    keyDest = (targetPID, st.targetWindow)
+                }
+            }
+            lastKeyTarget = keyDest
+        }
+        return keyDest
+    }
+
+    /// Keys typed on a remote client: posted to where the pane's keys go.
+    func remoteKeys(_ keys: [(code: CGKeyCode, text: String?)]) {
+        deliverQueue.async { [self] in
+            let st = state.withLock { $0 }
+            let dest = keyDestination(st)
+            if awakeWindows.insert(dest.wid).inserted {
+                SkyLight.silentActivate(pid: dest.pid, windowID: dest.wid)
+            } else {
+                SkyLight.markActive(pid: dest.pid, windowID: dest.wid)
+            }
+            for k in keys {
+                var units = Array((k.text ?? "").utf16)
+                let shifted = k.text.map { $0 != $0.lowercased() || "+*%!@#$^&()_".contains($0) } ?? false
+                for down in [true, false] {
+                    guard let e = CGEvent(keyboardEventSource: nil, virtualKey: k.code, keyDown: down) else { continue }
+                    e.flags = shifted ? .maskShift : []
+                    if !units.isEmpty { e.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units) }
+                    SkyLight.postEvent(e, toPid: dest.pid, windowID: dest.wid)
+                }
+            }
+            if debugInput { log("remote keys -> pid=\(dest.pid) wid=\(dest.wid): \(keys.map { $0.text ?? "#\($0.code)" }.joined())") }
+        }
     }
 
     /// A fresh mouse event like `e` (type, button, click count, modifiers, pressure) at `p`:
@@ -851,22 +1091,8 @@ final class InputTap: @unchecked Sendable {
             let st = state.withLock { $0 }
             // A sheet or Open/Save panel over the middle of the pane gets the keys; once it's gone,
             // the main window again.
-            var keyDest = lastKeyTarget ?? (targetPID, st.targetWindow)
-            // Looked up again at most every 150 ms: typing doesn't wait on the WindowServer per key.
+            let keyDest = keyDestination(st)
             let now = ProcessInfo.processInfo.systemUptime
-            if st.layout.content.width > 0, now - keyTargetCheckedAt > 0.15 {
-                keyTargetCheckedAt = now
-                let center = CGPoint(x: st.layout.content.midX, y: st.layout.content.midY)
-                if let hit = SkyLight.findWindow(at: center), hit.pid == targetPID, hit.windowID != st.targetWindow {
-                    let d = resolveDestination(hit: hit, mapped: center, s: st)
-                    keyDest = (d.pid, d.wid)
-                } else if keyDest.pid != targetPID || keyDest.wid != st.targetWindow {
-                    if SkyLight.windowBounds(keyDest.wid).map({ st.layout.content.intersects($0) }) != true {
-                        keyDest = (targetPID, st.targetWindow)
-                    }
-                }
-                lastKeyTarget = keyDest
-            }
             if awakeWindows.insert(keyDest.wid).inserted {
                 SkyLight.silentActivate(pid: keyDest.pid, windowID: keyDest.wid)
             } else if isDown, now - lastKeyAt > 0.5 {

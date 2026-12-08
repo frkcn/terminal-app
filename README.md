@@ -34,6 +34,13 @@ In the pane: the window's **red button** or **ctrl+q** closes it, **ctrl+esc** g
 keyboard back to the terminal. Everything else is the app's: clicks, drags, scroll, hover,
 the keyboard, cmd-shortcuts. `terminal-app doctor` checks permissions and leftovers.
 
+From another device attached to the same Rex session (Rex on an iPhone, another Mac), taps,
+clicks and typing reach the app too: the terminal reports them, and input this Mac's own mouse
+and keyboard didn't make is delivered to the app. While such input is recent the pane sends
+changes sparingly (20 fps, changed tiles only), which keeps Rex's server from falling behind.
+Rex on iOS sends only taps (no drags or scrolling), and opens the keyboard on a tap unless
+Settings › Keyboard › Open Keyboard Manually is on.
+
 ## How it works
 
 1. **A pooled private display per pane.** `CGVirtualDisplay` (private CoreGraphics API,

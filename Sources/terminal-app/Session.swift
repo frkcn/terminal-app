@@ -23,7 +23,11 @@ final class Session: @unchecked Sendable {
     private let inputQueue = DispatchQueue(label: "terminal-app.input", qos: .userInteractive)
     private var inputTap: InputTap?
 
-    private var scale: CGFloat
+    private var scale: CGFloat {
+        didSet { let s = scale; inputQueue.async { self.inputScale = s } }
+    }
+    /// Input queue only: `scale`, for mapping the terminal's mouse reports.
+    private var inputScale: CGFloat
     private let refreshRate: Int
     private var swapping = false
     private var recoveringStream = false
@@ -56,6 +60,28 @@ final class Session: @unchecked Sendable {
     private var framesIn = 0
     private var lastStats = Date()
     private var lastCalibMotionAt: TimeInterval = 0
+    /// Input queue only: a remote client's button is down (its drags are reported as motion).
+    private var remoteButtonDown = false
+    /// Main thread: input came from a remote client lately (until then, frames are sent sparingly).
+    private var remoteUntil: TimeInterval = 0
+    private var remoteMode = false
+
+    /// Rex re-encodes every frame for a remote client (an iPhone): at full rate and as whole
+    /// frames that's more than its server keeps up with, and the picture lags seconds behind.
+    private func noteRemoteInput() {
+        DispatchQueue.main.async { [self] in
+            remoteUntil = ProcessInfo.processInfo.systemUptime + 60
+            setRemoteMode(true)
+        }
+    }
+
+    private func setRemoteMode(_ on: Bool) {
+        guard on != remoteMode, pump != nil else { return }
+        remoteMode = on
+        pump.setMinInterval(on ? 1.0 / 20 : 0)
+        pump.queue.async { [self] in renderer.sparse = on }
+        log("remote viewer \(on ? "active: 20 fps, dirty tiles" : "idle: full rate")")
+    }
     private var watchdogTicks = 0
     /// The app created a window or sheet (Accessibility notification): check them on the next tick.
     private var childWindowsChanged = false
@@ -84,6 +110,7 @@ final class Session: @unchecked Sendable {
         self.scDisplay = scDisplay
         self.shareable = shareable
         self.scale = CGFloat(scale)
+        self.inputScale = CGFloat(scale)
         self.refreshRate = refreshRate
     }
 
@@ -624,36 +651,113 @@ final class Session: @unchecked Sendable {
                 let n = read(STDIN_FILENO, &buf, buf.count)
                 if n < 0, errno == EINTR { continue }
                 if n <= 0 { DispatchQueue.main.async { self.shutdown(message: nil) }; return }
-                let events = self.parser.feed(buf[0..<n])
-                self.inputQueue.async { self.handle(events) }
+                // What this Mac's own mouse and keyboard did just before the bytes came in: the input
+                // queue can be behind (calibration waits on the WindowServer), so local vs remote is
+                // decided now.
+                let physical = self.inputTap?.physicalSnapshot() ?? InputTap.PhysicalSnapshot()
+                if debugInput {
+                    let shown = buf[0..<n].map { (0x20..<0x7f).contains($0) ? String(UnicodeScalar($0)) : String(format: "\\x%02x", $0) }.joined()
+                    log("stdin \(n)B: \(shown)")
+                }
+                var events = self.parser.feed(buf[0..<n])
+                if self.parser.hasPending {
+                    // A lone ESC (the Escape key) or a split sequence: if nothing follows soon, it's whole.
+                    var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+                    if poll(&pfd, 1, 30) == 0 { events += self.parser.flushPending() }
+                }
+                guard !events.isEmpty else { continue }
+                let batch = events
+                self.inputQueue.async { self.handle(batch, physical: physical) }
             }
         }
         t.qualityOfService = .userInteractive
         t.start()
     }
 
-    private func handle(_ events: [InputEvent]) {
+    /// SGR mouse buttons (0 left, 1 middle, 2 right) as CoreGraphics numbers them (0 left, 1 right, 2 middle).
+    private static func cgButton(sgr: Int) -> Int64 { sgr == 1 ? 2 : sgr == 2 ? 1 : Int64(sgr) }
+
+    private func handle(_ events: [InputEvent], physical: InputTap.PhysicalSnapshot) {
+        var keys: [(code: CGKeyCode, text: String?)] = []
+        // Keys the terminal reports were typed on a remote client: the tap swallows the pane's keys
+        // on this Mac (and after ctrl+esc they're the terminal's, not the app's). Sent in order with
+        // the clicks around them.
+        func flushKeys() {
+            defer { keys.removeAll() }
+            guard !keys.isEmpty, let tap = inputTap, !physical.saw(.key) else { return }
+            noteRemoteInput()
+            tap.remoteKeys(keys)
+        }
         for ev in events {
             switch ev {
             case .quit:
                 DispatchQueue.main.async { self.shutdown(message: nil) }
                 return
             case let .focus(on):
+                flushKeys()
                 // The terminal moved focus to or from this pane: the keyboard follows (the app is
                 // never activated, so this is all it takes).
                 if debugInput { log("pane focus \(on)") }
                 inputTap?.setPaneFocused(on)
+            case let .key(code, text):
+                keys.append((code, text))
             case let .mouse(cb, x, y, pressed):
-                guard let tap = inputTap, x >= 0, y >= 0, cb & 64 == 0,
+                flushKeys()
+                // Buttons 8-11 (cb & 128): nothing to do with them.
+                guard let tap = inputTap, x >= 0, y >= 0, cb & 128 == 0 else { continue }
+                let panePoint = CGPoint(x: CGFloat(x) / inputScale, y: CGFloat(y) / inputScale)
+                let sgrButton = cb & 3
+                let isMotion = cb & 32 != 0
+                // Reports of a remote client's touches and clicks (the tap saw no real event):
+                // delivered from here, and never used to calibrate (the Mac's pointer is elsewhere).
+                if cb & 64 != 0 {
+                    if !physical.saw(.scroll), sgrButton < 2 {
+                        noteRemoteInput()
+                        if debugInput { log("remote wheel \(cb) at \(panePoint)") }
+                        tap.remoteScroll(panePoint: panePoint, lines: sgrButton == 0 ? 3 : -3)
+                    }
+                    continue
+                }
+                let isRelease = !isMotion && (!pressed || sgrButton == 3)
+                // A remote button that's down always gets its release (a click on this Mac at the same
+                // time mustn't leave the app holding the button).
+                if isRelease, remoteButtonDown {
+                    remoteButtonDown = false
+                    if debugInput { log("remote release at \(panePoint)") }
+                    tap.remoteMouse(panePoint: panePoint, button: 0, phase: .up)
+                    continue
+                }
+                if !isMotion, !physical.saw(.button) {
+                    guard !isRelease else { continue }
+                    noteRemoteInput()
+                    if debugInput { log("remote press button \(sgrButton) at \(panePoint)") }
+                    remoteButtonDown = true
+                    tap.remoteMouse(panePoint: panePoint, button: Self.cgButton(sgr: sgrButton), phase: .down)
+                    continue
+                }
+                if isMotion, remoteButtonDown, !physical.saw(.move) {
+                    if sgrButton == 3 {
+                        // Motion with no button: the release was lost.
+                        remoteButtonDown = false
+                        tap.remoteMouse(panePoint: panePoint, button: 0, phase: .up)
+                    } else {
+                        tap.remoteMouse(panePoint: panePoint, button: Self.cgButton(sgr: sgrButton), phase: .drag)
+                    }
+                    continue
+                }
+                // Only this Mac's own pointer calibrates: a report the tap saw no event for (a remote
+                // client's pointer) would teach the pane a wrong place.
+                guard isMotion ? physical.saw(.move) : physical.saw(.button),
                       let cursor = CGEvent(source: nil)?.location else { continue }
-                let isPress = cb & 32 == 0 && pressed
+                let isPress = !isMotion && pressed
                 let now = ProcessInfo.processInfo.systemUptime
-                if isPress || !tap.isCalibrated || now - lastCalibMotionAt >= 0.25 {
+                if isPress || now - lastCalibMotionAt >= (tap.isCalibrated ? 0.25 : 0.05) {
                     lastCalibMotionAt = now
-                    tap.calibrate(panePoint: CGPoint(x: CGFloat(x) / scale, y: CGFloat(y) / scale), cursor: cursor, exact: isPress)
+                    tap.calibrate(panePoint: panePoint, cursor: cursor, exact: isPress)
                 }
             }
         }
+        flushKeys()
     }
 
     private func installSignals() {
@@ -815,6 +919,7 @@ final class Session: @unchecked Sendable {
 
             // Detect dragging Rex/Ghostty/kitty across 1x <-> 2x displays even if SIGWINCH didn't fire.
             watchdogTicks &+= 1
+            if remoteMode, ProcessInfo.processInfo.systemUptime > remoteUntil { setRemoteMode(false) }
             let activeHostWin = inputTap?.currentHostWindow ?? hostWindowID
             if watchdogTicks % 4 == 0, let hostScale = HostTerminal.scale(forWindow: activeHostWin), hostScale != Int(scale) {
                 log("host display scale changed \(Int(scale))x -> \(hostScale)x (hostWin=\(activeHostWin))")
