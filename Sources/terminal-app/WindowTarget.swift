@@ -188,6 +188,17 @@ final class WindowTarget {
         if let ax { AXUIElementSetAttributeValue(ax, "AXFullScreen" as CFString, kCFBooleanFalse) }
     }
 
+    /// True if the window currently has an attached sheet (e.g. a "Do you want to save?" prompt).
+    func hasSheet() -> Bool {
+        guard let ax else { return false }
+        var v: CFTypeRef?
+        if AXUIElementCopyAttributeValue(ax, "AXSheets" as CFString, &v) == .success,
+           let sheets = v as? [AXUIElement], !sheets.isEmpty {
+            return true
+        }
+        return false
+    }
+
     enum State { case gone, minimized, hidden, fullScreen, shelved, normal }
 
     func state() -> State {
@@ -331,6 +342,17 @@ final class WindowTarget {
                 return t
             }
             if attempt == 0 { log("no window yet for pid \(pid), waiting") }
+            if let title, existing == nil, attempt >= 25, app?.isFinishedLaunching == true {
+                let openTitles = content.windows
+                    .filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }
+                    .compactMap { $0.title }
+                    .filter { !$0.isEmpty }
+                let hasMatch = openTitles.contains { $0.localizedCaseInsensitiveContains(title) }
+                if !hasMatch, !openTitles.isEmpty {
+                    let list = openTitles.map { "\"\($0)\"" }.joined(separator: ", ")
+                    throw AppError("the app has no open window titled \"\(title)\" (open windows: \(list))")
+                }
+            }
             if title == nil, app?.isFinishedLaunching == true {
                 if attempt >= 2, app?.isHidden == true {
                     app?.unhide()
@@ -350,6 +372,17 @@ final class WindowTarget {
                 }
             }
             try await Task.sleep(nanoseconds: 150_000_000)
+        }
+        if let title,
+           let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
+            let openTitles = content.windows
+                .filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }
+                .compactMap { $0.title }
+                .filter { !$0.isEmpty }
+            if !openTitles.isEmpty {
+                let list = openTitles.map { "\"\($0)\"" }.joined(separator: ", ")
+                throw AppError("the app has no open window titled \"\(title)\" (open windows: \(list))")
+            }
         }
         throw AppError("the app has no open window\(title.map { " titled \"\($0)\"" } ?? "") and didn't open one")
     }

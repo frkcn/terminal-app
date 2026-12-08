@@ -84,7 +84,8 @@ func usage(_ code: Int32) -> Never {
 
       terminal-app rex install|uninstall   "Terminal App: Open App in a Pane…" in Rex's command palette
       terminal-app skill setup|remove|status|show   teach agents (Claude Code, Codex…) to use terminal-app
-      terminal-app doctor [--fix]          check permissions and what older versions left behind
+      terminal-app pool [status|stop]      inspect or stop the warm virtual display pool
+      terminal-app doctor [--fix]          check permissions, display pool, and leftovers
       terminal-app update                  install the latest release (Homebrew: brew upgrade)
       terminal-app --version
 
@@ -102,6 +103,11 @@ func listWindows() async throws {
         guard let app = w.owningApplication, !app.applicationName.isEmpty, seen.insert(app.processID).inserted else { continue }
         print("\(app.applicationName.padding(toLength: 28, withPad: " ", startingAt: 0)) \(app.bundleIdentifier)")
     }
+}
+
+// Internal: persistent background display pool daemon (keeps virtual displays warm across panes).
+if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--display-daemon" {
+    DisplayPool.runDaemon()
 }
 
 // Internal: configure a private display from a fresh process (avoids stale CGDisplayMode cache).
@@ -143,6 +149,7 @@ if CommandLine.arguments.count >= 2 {
             try p.run(); p.waitUntilExit(); exit(p.terminationStatus)
         case ["doctor"]: exit(Doctor.run(fix: false))
         case ["doctor", "--fix"]: exit(Doctor.run(fix: true))
+        case _ where a.first == "pool": exit(DisplayPool.runCLI(Array(a.dropFirst())))
         case ["skill", "setup"]: try Skill.setup(); exit(0)
         case ["skill", "remove"]: Skill.remove(); exit(0)
         case ["skill", "status"]: Skill.status(); exit(0)

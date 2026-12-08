@@ -54,14 +54,29 @@ enum Doctor {
         }
         if let cpu = colorSyncCPU(), cpu > 25 {
             warn(String(format: "ColorSync is using %.0f%% CPU: the WindowServer is slow and clicks can be late or lost", cpu),
-                 "leftover display profiles (above), or many private displays created since startup (each adds\nload until a restart: a reboot clears it); restarting ColorSync may help:\n\(restartColorSync)")
+                 "leftover display profiles (above), or many private displays created since startup (each new\ndisplay adds load until a restart); restarting ColorSync may help:\n\(restartColorSync)")
         }
 
-        // Private displays with no terminal-app running (they go with their process, so this means one hung).
+        // Private displays: warm spares owned by the display pool daemon are expected and reused across panes.
         let ours = onlineDisplays().count
         let running = Agent.panes().count
-        if ours > running { warn("\(ours) private displays online but \(running) panes running", "a terminal-app process may be stuck: pkill -f 'terminal-app open'") }
-        else { ok("private displays: \(ours) for \(running) panes") }
+        if let pool = DisplayPool.status(), pool.ok {
+            let pooled = pool.displays ?? []
+            let inUse = pooled.filter { $0.leasedBy != nil }.count
+            let spares = pooled.count - inUse
+            if ours > pooled.count {
+                warn("\(ours) private displays online but pool owns \(pooled.count) (\(ours - pooled.count) unpooled)",
+                     "a non-pooled terminal-app process may be stuck: pkill -f 'terminal-app open'")
+            } else {
+                ok("display pool: \(pooled.count) online (\(inUse) in use, \(spares) warm spare\(spares == 1 ? "" : "s"), daemon pid \(pool.pid ?? 0))")
+            }
+        } else if let busyPID = DisplayPool.runningDaemonPID() {
+            ok("display pool daemon pid \(busyPID) is busy (creating or reconfiguring a display); \(ours) private display\(ours == 1 ? "" : "s") online")
+        } else if ours > running {
+            warn("\(ours) private displays online but \(running) panes running", "a terminal-app process may be stuck: pkill -f 'terminal-app open'")
+        } else {
+            ok("private displays: \(ours) for \(running) panes")
+        }
 
         // What terminal-app-next (merged into terminal-app) installed.
         let legacy = legacyInstalls()

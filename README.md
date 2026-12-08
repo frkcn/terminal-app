@@ -36,14 +36,23 @@ the keyboard, cmd-shortcuts. `terminal-app doctor` checks permissions and leftov
 
 ## How it works
 
-1. **A private display per pane.** `CGVirtualDisplay` (private CoreGraphics API,
+1. **A pooled private display per pane.** `CGVirtualDisplay` (private CoreGraphics API,
    `VirtualDisplay.swift`) makes an invisible display, as large as the screen the terminal
    is on and at its scale (Retina or not) and refresh rate (60/120 Hz), at the far corner of
    the display arrangement. A pane that's resized or zoomed is a crop of it, so it never
-   has to be replaced. It exists only while the pane runs.
-   - Displays reuse a small pool of identities ("Terminal Pane 1…8", the lowest free one, and a
-     retry keeps its own): macOS keeps a colour profile for every display it has seen, and new
-     ones keep ColorSync, and with it the WindowServer, busy.
+   has to be replaced.
+   - **Warm display pool (`DisplayPool.swift`):** a lightweight background daemon
+     (`terminal-app --display-daemon`, auto-started on first pane) owns the virtual displays
+     and leases them to panes over a local Unix socket. When a pane closes, its display stays
+     alive as a warm spare (retiring automatically after 60 minutes idle, configurable via
+     `TERMINAL_APP_POOL_IDLE_SECONDS`) and is reused immediately by the next pane — avoiding
+     repeated `CGVirtualDisplay` creation across pane open/close cycles and making subsequent
+     panes start much faster. Resolution or scale changes reconfigure the existing display in
+     place. `terminal-app pool` inspects the pool; `terminal-app pool stop` tears down idle
+     displays right away (note: the next pane will then have to create a fresh display).
+   - Displays reuse a small pool of identities ("Terminal Pane 1…8"): macOS keeps a colour
+     profile for every display it has seen, and new ones keep ColorSync, and with it the
+     WindowServer, busy.
    - Its mode is set by a fresh process of ours (`--configure-display`): once a process has
      read display modes, it never sees the modes of displays added later.
 2. **The pane is the window.** The window fills the pane (fixed-size windows like
@@ -110,13 +119,16 @@ The terminal's: for Rex, **Rex Server** needs Screen Recording and Accessibility
 - One window per pane (a second window the app opens shows on the pane's display too).
 - The menu bar shows the terminal's menus, not the app's (its shortcuts work).
 - Input methods that compose text in a separate window (Japanese, Chinese) are untested.
-- The private display shows in System Settings > Displays while a pane is open.
-- **Each pane slows macOS down a little, until you restart.** Every private display that's
-  created leaves macOS asking ColorSync for display information a bit more often (about 25
-  more requests a minute per pane opened since startup), even after the pane closes. After
-  dozens of panes, ColorSync can use 40% CPU or more and the WindowServer gets slow: clicks
-  arrive late, panes take longer to start. A restart clears it. `terminal-app doctor` warns
-  when ColorSync is busy.
+- A warm pooled display stays visible in System Settings > Displays (and Mission Control)
+  for 60 minutes after your last pane closes so subsequent panes reuse it without creating a
+  new display, then retires automatically. `terminal-app pool stop` removes idle displays
+  sooner, at the cost of creating a fresh display on the next pane.
+- **Each newly created private display adds a small permanent ColorSync cost until restart.**
+  Every time macOS creates a fresh `CGVirtualDisplay` (additional concurrent panes, after the
+  60-minute idle retirement, after `terminal-app pool stop`, or after an update restarts the
+  pool daemon), macOS asks ColorSync for display info a bit more often until reboot. Reusing
+  warm spares eliminates that cost across consecutive panes; `terminal-app doctor` warns if
+  ColorSync CPU ever gets high.
 
 ## Testing
 

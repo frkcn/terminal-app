@@ -31,7 +31,8 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
 - `InputTap.swift`: the event tap and the delivery queue; calibration; focus handoff.
 - `SkyLight.swift`: private SkyLight calls (post to a pid, silent activation, hit tests).
 - `HostTerminal.swift`: which terminal we're in, its window, scale, refresh rate.
-- `VirtualDisplay.swift`: the pane's private display (identity pool, mode, placement).
+- `VirtualDisplay.swift`: the pane's private display (pooled lease, mode, placement).
+- `DisplayPool.swift`: persistent background display pool daemon (`--display-daemon`, `pool status|stop`, warm spare reuse, in-place reconfigure, crash window rescue).
 - `WindowTarget.swift`: one app window through Accessibility; finding/launching the app.
 - `Capture.swift`, `KittyRenderer.swift`: ScreenCaptureKit stream, kitty graphics.
 - `Sources/CGVirtualDisplayPrivate`: private display API declarations, NEON diff/swizzle, shm.
@@ -53,8 +54,12 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
 - **Every private display created costs ColorSync a little, until reboot.** A macOS agent keeps
   asking colorsync.displayservices for display info, about 25 more requests a minute for every
   private display ever created since boot (measured: Rex splits add none; 3 panes added 74). A
-  day of heavy testing gets ColorSync to 40% CPU and more. Don't create displays you don't need
-  (a zoom that outgrows the display swaps it for a new one); a reboot resets it.
+  day of heavy testing gets ColorSync to 40% CPU and more. This is why `DisplayPool.swift`
+  keeps virtual displays alive as warm spares (retiring after 60 min idle, configurable via
+  `TERMINAL_APP_POOL_IDLE_SECONDS`) in a persistent background daemon and reconfigures them in
+  place (`applySettings:`) rather than creating/destroying a `CGVirtualDisplay` per pane or
+  swap. Don't call `terminal-app pool stop` in test loops — reusing warm spares keeps total
+  creations per boot minimal (typically 1–2).
 - **Display modes:** once a process has read display modes, it never sees later displays'
   modes; the mode is set by a fresh process (`--configure-display`). `CGDisplayPixelsWide`
   reports points for HiDPI modes.

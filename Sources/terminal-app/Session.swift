@@ -112,8 +112,7 @@ final class Session: @unchecked Sendable {
         tty.write("\u{1b}[H \(appName)  ·  ctrl+esc: keyboard back to \(hostName)  ·  ctrl+q: close")
 
         if let vd {
-            let offDesktop = CGPoint(x: vd.bounds.minX, y: vd.bounds.minY + 40)
-            if target.ax != nil { target.setPosition(offDesktop) }
+            if target.ax != nil { target.setPosition(offDesktopOrigin(on: vd)) }
         }
         NSRunningApplication(processIdentifier: target.pid)?.unhide()
         // A just-launched app can take seconds to answer Accessibility (a busy Mac, after login).
@@ -128,6 +127,15 @@ final class Session: @unchecked Sendable {
         let size = tty.size()
         if let vd { lastDisplayBounds = vd.bounds }
         placeWindow(blocking: true)
+        // A window opened in the background on the main screen (e.g. `open -g`) can start shelved in
+        // Stage Manager; moving it to the centered pane position on the virtual display unshelves it
+        // automatically without activating the app. Wait briefly for that expansion animation to finish.
+        if vd != nil, target.state() == .shelved {
+            target.setPosition(expectedFrame.origin)
+            let deadline = Date().addingTimeInterval(0.45)
+            while target.state() == .shelved, Date() < deadline { usleep(20_000) }
+            placeWindow(blocking: true)
+        }
         await MainActor.run {
             target.startPositionLock { [weak self] in self?.expectedFrame.origin ?? .zero }
         }
@@ -331,6 +339,14 @@ final class Session: @unchecked Sendable {
 
     // MARK: - Layout & Capture Config
 
+    /// Centered origin on `vd`, well clear of Stage Manager's left-edge thumbnail strip at `vd.bounds.minX`.
+    private func offDesktopOrigin(on vd: VirtualDisplay) -> CGPoint {
+        let b = vd.bounds
+        let paneW = min(paneSize().width, b.width)
+        let cx = (b.minX + max(200, (b.width - paneW) / 2)).rounded(.down)
+        return CGPoint(x: min(cx, max(b.minX, b.maxX - 300)), y: b.minY + 80)
+    }
+
     private func paneSize() -> CGSize {
         let size = tty.size()
         return CGSize(
@@ -518,7 +534,7 @@ final class Session: @unchecked Sendable {
     }
 
     private func swapDisplay() {
-        guard !swapping, !shuttingDown, vd != nil else { return }
+        guard !swapping, !shuttingDown, let curVD = vd else { return }
         swapping = true
         let t = Date()
         let activeHostWin = inputTap?.currentHostWindow ?? hostWindowID
@@ -528,29 +544,68 @@ final class Session: @unchecked Sendable {
         let hz = refreshRate
 
         Task {
-            guard let (nvd, nsc, content) = await VirtualDisplay.make(name: "Pane · \(appName)", size: size, scale: targetScale, refreshRate: hz) else {
-                await MainActor.run { swapping = false; relayoutDeferred = false }
-                return
+            let newVD: VirtualDisplay
+            let newSC: SCDisplay
+            let content: SCShareableContent
+            let wasPooled = curVD.isPooled
+
+            if wasPooled {
+                await capture.stop()
+                if let (nsc, fresh) = await curVD.reconfigure(size: size, scale: targetScale, refreshRate: hz) {
+                    newVD = curVD
+                    newSC = nsc
+                    content = fresh
+                } else if !curVD.isValid,
+                          let (nvd, nsc, fresh) = await VirtualDisplay.make(name: "Pane · \(appName)", size: size, scale: targetScale, refreshRate: hz) {
+                    // The old lease timed out and was closed: take a fresh lease instead of
+                    // restarting capture on a display the daemon may have returned to the pool.
+                    newVD = nvd
+                    newSC = nsc
+                    content = fresh
+                } else {
+                    await MainActor.run {
+                        swapping = false
+                        relayoutDeferred = false
+                        if curVD.isValid {
+                            handleStreamInterruption(AppError("display reconfigure failed"))
+                        } else {
+                            shutdown(message: "lost virtual display lease")
+                        }
+                    }
+                    return
+                }
+            } else {
+                guard let (nvd, nsc, fresh) = await VirtualDisplay.make(name: "Pane · \(appName)", size: size, scale: targetScale, refreshRate: hz) else {
+                    await MainActor.run { swapping = false; relayoutDeferred = false }
+                    return
+                }
+                await capture.stop()
+                newVD = nvd
+                newSC = nsc
+                content = fresh
             }
-            await capture.stop()
+
             await MainActor.run {
-                target.setPosition(CGPoint(x: nvd.bounds.minX, y: nvd.bounds.minY + 40))
+                target.setPosition(offDesktopOrigin(on: newVD))
                 let oldID = vd?.id
-                vd = nvd
-                scDisplay = nsc
-                if let oldID { for _ in 0..<50 where CGDisplayBounds(oldID).width > 0 { usleep(10_000) } }
+                vd = newVD
+                scDisplay = newSC
+                lastDisplayBounds = newVD.bounds
+                if !wasPooled, let oldID, oldID != newVD.id {
+                    for _ in 0..<50 where CGDisplayBounds(oldID).width > 0 { usleep(10_000) }
+                }
                 vd?.moveOutOfTheWay()
                 placeWindow()
                 inputTap?.setLayout(layoutForTap())
             }
             do {
                 shareable = content
-                try await capture.start(filter: displayCaptureFilter(nsc), config: displayCaptureConfig())
+                try await capture.start(filter: displayCaptureFilter(newSC), config: displayCaptureConfig())
             } catch {
                 await MainActor.run { swapping = false; handleStreamInterruption(error) }
                 return
             }
-            log(String(format: "display swapped in %.0fms", Date().timeIntervalSince(t) * 1000))
+            log(String(format: "display %@ in %.0fms", wasPooled ? "reconfigured" : "swapped", Date().timeIntervalSince(t) * 1000))
             await MainActor.run {
                 swapping = false
                 let sz = tty.size()
@@ -771,7 +826,15 @@ final class Session: @unchecked Sendable {
             case .minimized: target.unminimize(); return
             case .hidden: NSRunningApplication(processIdentifier: target.pid)?.unhide(); return
             case .fullScreen: target.leaveFullScreen(); return
-            case .shelved, .gone, .normal: break
+            case .shelved:
+                // Never activate the app; if Stage Manager shelved it on the virtual display,
+                // keep nudging it back to its centered pane origin. In window mode (vd == nil),
+                // fall through so sheets and frame clamping still run.
+                if vd != nil {
+                    target.setPosition(expectedFrame.origin)
+                    return
+                }
+            case .gone, .normal: break
             }
 
             // Keep sheets and Open/Save panels inside the pane: when the app opens one, and once a second.
@@ -990,17 +1053,35 @@ final class Session: @unchecked Sendable {
         target.stopPositionLock()
         Agent.unregister()
 
+        let avoidBounds = vd?.bounds ?? .zero
         if launchedByUs && !opts.keepRunning {
             let hostWasFront = hostPID > 0 && SkyLight.frontmostPID() == hostPID
             let app = NSRunningApplication(processIdentifier: target.pid)
             app?.terminate()
-            // When an app quits, macOS makes the next app in line active (often Finder), even if it
-            // never was: with Stage Manager that shelves the terminal. Give it back to the terminal.
-            if hostWasFront, let app { keepHostFront(after: app) }
+            // Wait for the app to quit without flashing slow-quitting apps onto the real screen;
+            // only move the window back if a Save/modal sheet appears or it is still alive after ~2 s.
+            if let app {
+                let quitDeadline = Date().addingTimeInterval(2.0)
+                while !app.isTerminated && !target.hasSheet(), Date() < quitDeadline {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                }
+                if !app.isTerminated {
+                    if target.state() != .gone { target.restoreFrame(avoiding: avoidBounds) }
+                } else if hostWasFront {
+                    keepHostFront(after: app)
+                }
+            }
         } else if target.openedForPane {
             target.close()
+            let closeDeadline = Date().addingTimeInterval(1.5)
+            while target.state() != .gone && !target.hasSheet(), Date() < closeDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            if target.state() != .gone {
+                target.restoreFrame(avoiding: avoidBounds)
+            }
         } else {
-            target.restoreFrame(avoiding: vd?.bounds ?? .zero)
+            target.restoreFrame(avoiding: avoidBounds)
         }
 
         renderer?.cleanup()
@@ -1011,8 +1092,12 @@ final class Session: @unchecked Sendable {
 
         Task {
             await capture.stop()
+            self.vd?.release()
             exit(0)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            self.vd?.release()
+            exit(0)
+        }
     }
 }

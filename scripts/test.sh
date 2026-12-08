@@ -17,6 +17,8 @@ swift build -c release 2>&1 | tail -1
 swiftc -O -o "$KIT" scripts/testkit.swift || exit 2
 printf 'ALPHA BRAVO CHARLIE DELTA\n' > "$DOC"; for i in $(seq 1 300); do echo "line $i of a long document" >> "$DOC"; done
 DISPLAYS0=$("$KIT" displays)
+INUSE0=$("$BIN" pool status | head -1 | sed -nE 's/.*\(([0-9]+) in use.*/\1/p')
+INUSE0=${INUSE0:-0}
 # A slow WindowServer (a busy ColorSync, a loaded Mac) makes results mean nothing: measure what
 # matters, its hit-test latency (about 0.1 ms when healthy, tens of ms when not).
 # (best of three: a build just finished can cause a passing spike)
@@ -145,7 +147,9 @@ osa 'quit app "Calculator"'
 "$KIT" release >/dev/null   # nothing held from the steps before (a ctrl-click is a right click)
 echo "TextEdit: select, title bar, scroll"
 open -g -a TextEdit "$DOC"; sleep 1
+N=$(lines)
 start open --window test-doc.txt TextEdit && ok "starts" || bad "starts"
+since "$N" | grep -q 'pool slot .*, reused' && ok "reused warm pooled display" || bad "reused warm pooled display"
 calibrate
 "$KIT" drag $(at 8 37) 80; sleep 0.3
 check "drag selects" "$("$KIT" selected test-doc.txt | cut -c 1-5)" "ALPHA"
@@ -169,7 +173,12 @@ rex send-key -b "$PANE" ctrl+q; sleep 1.5
 echo "After the pane closes"
 check "Rex is the active app" "$("$KIT" front)" "Rex"
 check "cmd+tab is on" "$("$KIT" hotkeys)" "on"
-check "no private display left" "$("$KIT" displays)" "$DISPLAYS0"
+POOL_LINE=$("$BIN" pool status | head -1)
+INUSE=$(echo "$POOL_LINE" | sed -nE 's/.*\(([0-9]+) in use.*/\1/p')
+INUSE=${INUSE:-0}
+check "display returned to warm pool (in use unchanged)" "$INUSE" "$INUSE0"
+POOLED=$(echo "$POOL_LINE" | sed -nE 's/.*: ([0-9]+) online.*/\1/p')
+check "no unpooled private display left" "$("$KIT" displays)" "${POOLED:-$DISPLAYS0}"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
